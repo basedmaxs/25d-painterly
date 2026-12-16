@@ -1,0 +1,14 @@
+{
+  "name": "cast2d-blender-bridge",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Renders foziscribe cast2d characters into transparent PNG sequences synced to Blender camera yaw",
+  "scripts": {
+    "build": "npx esbuild entry.ts --bundle --outfile=bundle.js --format=iife",
+    "render": "node render_cast2d.mjs --manifest ../build/yaw_manifest.json --out ../build/chars"
+  },
+  "dependencies": {
+    "esbuild": "^0.24.2",
+    "playwright": "^1.50.0"
+  }
+}

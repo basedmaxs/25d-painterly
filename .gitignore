@@ -1,0 +1,7 @@
+node_modules/
+cast2d_bridge/node_modules/
+cast2d_bridge/bundle.js
+build/
+episodes/*/.cache/
+__pycache__/
+*.pyc

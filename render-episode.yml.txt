@@ -1,0 +1,236 @@
+name: Render Episode v7 Painterly (Preview + Audit + 20-Chunk Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode:
+        description: "Folder episode (misal: episodes/01_bebek_mang_udin)"
+        required: true
+        default: "episodes/01_bebek_mang_udin"
+      preview_only:
+        description: "TRUE = Preview Contact Sheet + Audit Warna (~1-2 menit) | FALSE = Render Penuh 20 Chunk + Release"
+        required: true
+        type: boolean
+        default: true
+      fetch_polyhaven:
+        description: "Unduh tekstur PBR CC0 dari Poly Haven (opsional, aman fallback)"
+        required: true
+        type: boolean
+        default: true
+      fetch_hf_assets:
+        description: "Unduh model 3D dari Hugging Face dataset sesuai assets.json (opsional)"
+        required: true
+        type: boolean
+        default: false
+      sculta_cmd:
+        description: "Opsional: perintah CLI Sculta (placeholder: {prompt}, {out}, {slot})"
+        required: false
+        default: ""
+      engine:
+        description: "Render engine (CYCLES disarankan untuk CPU headless)"
+        required: true
+        type: choice
+        options:
+          - CYCLES
+          - EEVEE
+        default: "CYCLES"
+      samples:
+        description: "Sample per frame untuk render penuh"
+        required: true
+        default: "28"
+      chunks:
+        description: "Jumlah worker paralel (repo publik maks 20)"
+        required: true
+        type: choice
+        options:
+          - "20"
+          - "16"
+          - "12"
+          - "8"
+          - "4"
+        default: "20"
+      pbr_res:
+        description: "Resolusi tekstur PBR Poly Haven"
+        required: true
+        type: choice
+        options:
+          - "1k"
+          - "2k"
+        default: "1k"
+      enable_sound_design:
+        description: "Otomatis rakit BGM adaptif + SFX + auto-ducking narasi"
+        required: true
+        type: boolean
+        default: true
+      release_tag:
+        description: "Tag GitHub Release (kosongkan untuk otomatis)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  BLENDER_VERSION: "4.2.3"
+  BLENDER_DIR: "/opt/blender"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix_json: ${{ steps.calc_chunks.outputs.matrix_json }}
+      ep_slug: ${{ steps.calc_chunks.outputs.ep_slug }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: test -f "${{ inputs.episode }}/scene.py"
+      - id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.BLENDER_DIR }}
+          key: blender-linux-x64-${{ env.BLENDER_VERSION }}-v3
+      - name: Install Blender ${{ env.BLENDER_VERSION }} LTS (Multi-Mirror)
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p "${{ env.BLENDER_DIR }}"
+          FILE="blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
+          for URL in \
+            "https://mirror.clarkson.edu/blender/release/Blender4.2/${FILE}" \
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2/${FILE}" \
+            "https://mirrors.ocf.berkeley.edu/blender/release/Blender4.2/${FILE}" \
+            "https://download.blender.org/release/Blender4.2/${FILE}"; do
+            if curl -fL --retry 2 --connect-timeout 15 -A "Mozilla/5.0" "${URL}" -o /tmp/blender.tar.xz && xz -l /tmp/blender.tar.xz >/dev/null 2>&1; then
+              break
+            fi
+            rm -f /tmp/blender.tar.xz
+          done
+          test -f /tmp/blender.tar.xz
+          sudo tar -xf /tmp/blender.tar.xz --strip-components=1 -C "${{ env.BLENDER_DIR }}"
+          rm -f /tmp/blender.tar.xz
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxrender1 libxi6 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1 libegl1 python3-pil python3-numpy
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - uses: actions/cache@v4
+        with: { path: ~/.cache/ms-playwright, key: playwright-chromium-ubuntu24-v1 }
+      - working-directory: cast2d_bridge
+        run: npm install && npx playwright install --with-deps chromium && npm run build
+      - if: ${{ inputs.fetch_hf_assets }}
+        env: { HF_TOKEN: "${{ secrets.HF_TOKEN }}" }
+        run: python3 blender_engine/download_hf_assets.py --episode "${{ inputs.episode }}" || true
+      - if: ${{ inputs.sculta_cmd != '' }}
+        run: python3 blender_engine/sculta_bridge.py --episode "${{ inputs.episode }}" --cmd "${{ inputs.sculta_cmd }}" || true
+      - if: ${{ inputs.fetch_polyhaven }}
+        run: python3 blender_engine/download_polyhaven.py --episode "${{ inputs.episode }}" --res "${{ inputs.pbr_res }}" --hdri-res 2k || true
+      - run: python3 blender_engine/image_assets.py --episode "${{ inputs.episode }}"
+      - name: Ekspor manifest & Render cast2d
+        run: |
+          unset OCIO
+          "${{ env.BLENDER_DIR }}/blender" -b --python "${{ inputs.episode }}/scene.py" -- --mode manifest
+          cd cast2d_bridge && node render_cast2d.mjs --manifest ../build/yaw_manifest.json --out ../build/chars
+      - name: Preview Contact Sheet & Audit Warna/Kontras
+        if: ${{ inputs.preview_only }}
+        run: |
+          unset OCIO
+          "${{ env.BLENDER_DIR }}/blender" -b --python "${{ inputs.episode }}/scene.py" -- --mode preview --engine "${{ inputs.engine }}"
+          python3 blender_engine/frame_auditor.py --dir build/preview
+      - if: ${{ inputs.preview_only }}
+        uses: actions/upload-artifact@v4
+        with: { name: preview-contact-sheet, path: build/preview, retention-days: 7 }
+      - id: calc_chunks
+        run: |
+          python3 - << 'EOF'
+          import json, math, os
+          with open("build/render_meta.json") as f: meta = json.load(f)
+          s, e = int(meta["start_frame"]), int(meta["end_frame"])
+          n = int("${{ inputs.chunks }}")
+          step = math.ceil((e - s + 1) / n)
+          chunks = [{"id": i + 1, "start": s + i * step, "end": min(e, s + (i + 1) * step - 1)} for i in range(n) if s + i * step <= e]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix_json={json.dumps({'chunk': chunks})}\n")
+              out.write(f"ep_slug={os.path.basename(os.path.normpath('${{ inputs.episode }}'))}\n")
+          EOF
+      - if: ${{ !inputs.preview_only }}
+        run: |
+          mkdir -p build/ep_cache
+          [ -d "${{ inputs.episode }}/.cache" ] && cp -r "${{ inputs.episode }}/.cache/." build/ep_cache/ || true
+      - if: ${{ !inputs.preview_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-assets
+          compression-level: 1
+          path: |
+            build/chars
+            build/ep_cache
+            build/subtitles.ass
+            build/render_meta.json
+          retention-days: 1
+
+  render-chunk:
+    needs: prepare
+    if: ${{ !inputs.preview_only }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache-blender
+        uses: actions/cache@v4
+        with: { path: "${{ env.BLENDER_DIR }}", key: "blender-linux-x64-${{ env.BLENDER_VERSION }}-v3" }
+      - if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          sudo mkdir -p "${{ env.BLENDER_DIR }}"
+          FILE="blender-${{ env.BLENDER_VERSION }}-linux-x64.tar.xz"
+          for URL in "https://mirror.clarkson.edu/blender/release/Blender4.2/${FILE}" "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2/${FILE}" "https://mirrors.ocf.berkeley.edu/blender/release/Blender4.2/${FILE}"; do
+            if curl -fL -A "Mozilla/5.0" "${URL}" -o /tmp/blender.tar.xz && xz -l /tmp/blender.tar.xz >/dev/null 2>&1; then break; fi
+          done
+          sudo tar -xf /tmp/blender.tar.xz --strip-components=1 -C "${{ env.BLENDER_DIR }}"
+          rm -f /tmp/blender.tar.xz
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libxrender1 libxi6 libxxf86vm1 libxfixes3 libxkbcommon0 libsm6 libgl1 libegl1 xvfb
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-assets, path: build }
+      - run: |
+          mkdir -p "${{ inputs.episode }}/.cache"
+          [ -d build/ep_cache ] && cp -r build/ep_cache/. "${{ inputs.episode }}/.cache/" || true
+      - run: |
+          unset OCIO
+          mkdir -p build/frames
+          "${{ env.BLENDER_DIR }}/blender" -b --python "${{ inputs.episode }}/scene.py" -- \
+            --mode render --engine "${{ inputs.engine }}" --samples "${{ inputs.samples }}" \
+            --start-frame "${{ matrix.chunk.start }}" --end-frame "${{ matrix.chunk.end }}" --frames-dir build/frames
+      - uses: actions/upload-artifact@v4
+        with: { name: "frames-chunk-${{ matrix.chunk.id }}", compression-level: 1, path: "build/frames/*.png", retention-days: 1 }
+
+  stitch:
+    needs: [prepare, render-chunk]
+    if: ${{ !inputs.preview_only }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fontconfig python3-pil python3-numpy
+      - run: |
+          mkdir -p build/fonts ~/.local/share/fonts
+          curl -fL "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-ExtraBold.ttf" -o build/fonts/Montserrat-ExtraBold.ttf
+          curl -fL "https://github.com/JulietaUla/Montserrat/raw/master/fonts/ttf/Montserrat-Bold.ttf" -o build/fonts/Montserrat-Bold.ttf
+          cp build/fonts/*.ttf ~/.local/share/fonts/ && fc-cache -fv
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-assets, path: build }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "frames-chunk-*", merge-multiple: true, path: build/frames }
+      - run: |
+          SOUND_FLAG=""
+          [ "${{ inputs.enable_sound_design }}" != "true" ] && SOUND_FLAG="--no-sound-design"
+          python3 blender_engine/stitch_video.py \
+            --episode "${{ inputs.episode }}" \
+            --frames-dir build/frames --meta build/render_meta.json \
+            --ass build/subtitles.ass --fonts-dir build/fonts $SOUND_FLAG --out build/final_video.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: final-video-mp4, compression-level: 0, path: build/final_video.mp4, retention-days: 14 }
+      - env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          [ -z "$TAG" ] && TAG="render-${{ needs.prepare.outputs.ep_slug }}-v7-run${{ github.run_number }}"
+          cp build/final_video.mp4 "build/${{ needs.prepare.outputs.ep_slug }}_v7_run${{ github.run_number }}.mp4"
+          gh release create "$TAG" "build/${{ needs.prepare.outputs.ep_slug }}_v7_run${{ github.run_number }}.mp4" \
+            --title "Render v7 Painterly: ${{ needs.prepare.outputs.ep_slug }} (#${{ github.run_number }})" \
+            --notes "Dirender dengan v7 Painterly Hybrid Engine (Freestyle Ink Outlines, Stylized Sky, Contact Shadows, BGM+SFX, Montserrat Subtitle)."
