@@ -1,0 +1,30 @@
+name: Unzip Repo Otomatis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Ekstrak ZIP ke root repo
+        run: |
+          unzip -oq diorama-25d-painterly-v7.zip
+          cp diorama-25d-painterly/.github/workflows/render-episode.yml ./render-episode.yml.txt
+          rm -rf diorama-25d-painterly/.github
+          cp -r diorama-25d-painterly/. .
+          rm -rf diorama-25d-painterly diorama-25d-painterly-v7.zip
+
+      - name: Commit dan push hasil ekstrak
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Unzip diorama-25d-painterly-v7.zip"
+          git push
